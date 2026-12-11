@@ -24,9 +24,9 @@ try {
   await page.waitForSelector('.home-page, .home-shell');
   async function checkAccount() {
     await page.click('[aria-label="Account settings"]');
-    await page.waitForSelector('dialog[open] .account-actions', {visible:true});
+    await page.waitForSelector('dialog[open] .account-identity', {visible:true});
     assert.match(await page.$eval('dialog[open]', dialog=>dialog.textContent), /sync-smoke@example\.test/);
-    await page.click('dialog[open] .account-actions button');
+    await page.click('dialog[open] .account-close');
     await page.waitForSelector('dialog[open]', {hidden:true});
   }
   await checkAccount();
@@ -106,7 +106,7 @@ try {
   await editor.click('[aria-label="Account settings"]');
   await editor.click('.avatar-choices [aria-label="Honey"]');
   await editor.waitForFunction(()=>document.querySelector('.avatar-choices [aria-label="Honey"]')?.getAttribute('aria-pressed')==='true');
-  await editor.click('dialog[open] .account-actions button');
+  await editor.click('dialog[open] .account-close');
   const readView=()=>editor.$eval('#canvas',canvas=>{
     const world=canvas.querySelector('.world'), z=world.getBoundingClientRect().width/world.offsetWidth;
     return {x:(canvas.scrollLeft+canvas.clientWidth/2)/z,y:(canvas.scrollTop+canvas.clientHeight/2)/z,

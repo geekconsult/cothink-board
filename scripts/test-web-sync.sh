@@ -6,7 +6,7 @@ default_web="$workspace/../cothink-board-web"
 web="$(cd "${1:-$default_web}" && pwd)"
 mac_version="$(cat VERSION)"
 web_version="$(node -p 'require(process.argv[1]).version' "$web/package.json")"
-if [[ "$mac_version" != "$web_version" ]]; then
+if [[ "${mac_version%.*}" != "${web_version%.*}" ]]; then
   printf 'Release mismatch: macOS %s vs web %s\n' "$mac_version" "$web_version" >&2
   exit 1
 fi

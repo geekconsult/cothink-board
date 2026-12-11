@@ -18,13 +18,16 @@ public struct CloudReminderItem: Codable, Equatable, Sendable {
 
 public enum CloudConflictChoice { case mac, web }
 public enum CloudSyncError: LocalizedError {
-    case accountChanged, invalidWorkspace, busy
+    case accountChanged, invalidWorkspace, invalidResponse, busy
+    case invalidWorkspaceField(String)
     case conflict(String), readOnly(String), http(Int)
 
     public var errorDescription: String? {
         switch self {
         case .accountChanged: return "This local workspace belongs to another CoThink account."
         case .invalidWorkspace: return "The web workspace contains an item this version of CoThink cannot read."
+        case .invalidResponse: return "The CoThink server returned an unreadable workspace response."
+        case .invalidWorkspaceField(let field): return "The web workspace contains a missing or unsupported value at \(field)."
         case .busy: return "Another sync is already running."
         case .conflict(let field): return "The Mac and web both changed \(field). Choose which change to keep."
         case .readOnly(let title): return "Your local edits to “\(title)” cannot be published with your current access."
@@ -82,8 +85,23 @@ indirect enum CloudJSON: Equatable, Codable {
     init<T: Encodable>(encoding item: T) throws {
         self = try JSONDecoder().decode(Self.self, from: JSONEncoder().encode(item))
     }
-    func decode<T: Decodable>(_ type: T.Type) throws -> T {
-        try JSONDecoder().decode(type, from: JSONEncoder().encode(self))
+    func decodeWorkspaceItem<T: Decodable>(_ type: T.Type, at location: String) throws -> T {
+        do {
+            return try JSONDecoder().decode(type, from: JSONEncoder().encode(self))
+        } catch let error as DecodingError {
+            let path: [any CodingKey]
+            switch error {
+            case .keyNotFound(let key, let context): path = context.codingPath + [key]
+            case .typeMismatch(_, let context), .valueNotFound(_, let context), .dataCorrupted(let context):
+                path = context.codingPath
+            @unknown default: path = []
+            }
+            let field = path.reduce(location) { location, key in
+                if let index = key.intValue { return "\(location)[\(index)]" }
+                return "\(location).\(key.stringValue)"
+            }
+            throw CloudSyncError.invalidWorkspaceField(field)
+        }
     }
     var dictionary: [String: Self] {
         get throws {
@@ -105,6 +123,10 @@ indirect enum CloudJSON: Equatable, Codable {
         guard case .string(let s) = self else { return nil }
         return s
     }
+    var boolean: Bool? {
+        guard case .bool(let value) = self else { return nil }
+        return value
+    }
     static func index(_ values: [Self]) throws -> [String: Self] {
         var result: [String: Self] = [:]
         for value in values {
@@ -116,6 +138,18 @@ indirect enum CloudJSON: Equatable, Codable {
 
 enum CloudWorkspaceDocument {
     static let empty: CloudJSON = .object(["boards": .array([]), "lists": .array([])])
+
+    // Some older imports and API edits contain styles the web renderer falls back
+    // from. Apply native defaults in the projection only. The merge keeps the
+    // original JSON on the server unless the Mac edits the field.
+    private static func useSupportedStyles(in item: inout [String: CloudJSON]) {
+        for key in ["fontSize", "strokeWidth"] {
+            if case .number? = item[key] { continue }
+            item[key] = nil
+        }
+        item["strokeColor"] = item["strokeColor"]?.text.map(CloudJSON.string)
+        if item["strokeStyle"]?.text.flatMap(LineStyle.init(rawValue:)) == nil { item["strokeStyle"] = nil }
+    }
 
     static func project(_ local: CloudLocalWorkspace) throws -> CloudJSON {
         let boards = try local.boards.map { board -> CloudJSON in
@@ -149,7 +183,7 @@ enum CloudWorkspaceDocument {
         _ = try CloudJSON.index(boards)
         _ = try CloudJSON.index(lists)
         let existing = Dictionary(uniqueKeysWithValues: local.boards.map { ($0.id, $0) })
-        let decodedBoards: [Board] = try boards.map { value in
+        let decodedBoards: [Board] = try boards.enumerated().map { index, value in
             var board = try value.dictionary
             // These IDs become project directory names. Never accept a path from a server.
             guard let boardID = board["id"]?.text, boardID.count <= 256,
@@ -171,6 +205,7 @@ enum CloudWorkspaceDocument {
             let oldNotes = Dictionary(uniqueKeysWithValues: (old?.notes ?? []).map { ($0.id, $0) })
             board["notes"] = .array(try (value["notes"]?.items ?? []).map { note in
                 var item = try note.dictionary
+                useSupportedStyles(in: &item)
                 let native = item["id"]?.text.flatMap { oldNotes[$0] }
                 item["imagePath"] = native?.imagePath.map(CloudJSON.string)
                 item["reminderID"] = native?.reminderID.map(CloudJSON.string)
@@ -179,23 +214,28 @@ enum CloudWorkspaceDocument {
             })
             board["connections"] = .array(try (value["connections"]?.items ?? []).map { connection in
                 var item = try connection.dictionary
-                if item["arrow"] == nil || item["arrow"] == .null { item["arrow"] = .bool(item["direction"]?.text != "none") }
+                useSupportedStyles(in: &item)
+                let direction = item["direction"]?.text.flatMap(ConnectionDirection.init(rawValue:))
+                if direction == nil { item["direction"] = nil }
+                if item["route"]?.text.flatMap(ConnectionRoute.init(rawValue:)) == nil { item["route"] = nil }
+                item["arrow"] = .bool(item["arrow"]?.boolean ?? (direction != ConnectionDirection.none))
                 return .object(item)
             })
             board["groups"] = .array(try (value["groups"]?.items ?? []).map { group in
                 var item = try group.dictionary
-                if item["color"] == nil || item["color"] == .null { item["color"] = .string("#E6E9F5") }
+                useSupportedStyles(in: &item)
+                if item["color"]?.text == nil { item["color"] = .string("#E6E9F5") }
                 return .object(item)
             })
-            return try CloudJSON.object(board).decode(Board.self)
+            return try CloudJSON.object(board).decodeWorkspaceItem(Board.self, at: "boards[\(index)]")
         }
-        let decodedLists = try lists.map { value -> BoardList in
+        let decodedLists = try lists.enumerated().map { index, value -> BoardList in
             var list = try value.dictionary
             list["revision"] = .number(0)
             if list["title"]?.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true { list["title"] = .string("Untitled list") }
             let defaults: [String: CloudJSON] = ["description": .string(""), "boardIDs": .array([]), "tags": .array([]), "flagged": .bool(false), "color": .string("#7A8BA8")]
             for (key, fallback) in defaults where list[key] == nil || list[key] == .null { list[key] = fallback }
-            return try CloudJSON.object(list).decode(BoardList.self)
+            return try CloudJSON.object(list).decodeWorkspaceItem(BoardList.self, at: "lists[\(index)]")
         }
         let pinned = decodedLists.first { $0.id == document["pinnedListID"]?.text }
         let desk = try document["desk"]?.dictionary ?? [:]

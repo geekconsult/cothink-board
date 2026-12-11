@@ -57,7 +57,11 @@ public actor CloudWorkspaceSync {
         try Task.checkCancellation()
         let (data, response) = try await send(request)
         guard response.statusCode == 200 else { throw CloudSyncError.http(response.statusCode) }
-        return try JSONDecoder().decode(Response.self, from: data)
+        do {
+            return try JSONDecoder().decode(Response.self, from: data)
+        } catch is DecodingError {
+            throw CloudSyncError.invalidResponse
+        }
     }
 
     public func synchronize(preference: CloudConflictChoice? = nil) async throws {
